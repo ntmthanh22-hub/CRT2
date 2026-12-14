@@ -3,6 +3,7 @@ import pandas as pd
 import datetime
 import os
 import sqlite3
+import requests
 from PIL import Image, ImageDraw, ImageFont
 import io
 
@@ -55,11 +56,18 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # =====================================================================
-# PHẦN 0: CƠ SỞ DỮ LIỆU THEO EMAIL & LƯỢT TRUY CẬP (SQLITE)
+# PHẦN 0: CƠ SỞ DỮ LIỆU THEO EMAIL & LƯỢT TRUY CẬP (GOOGLE SHEET + SQLITE DỰ PHÒNG)
 # =====================================================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "health_schedule_by_email.db")
 COUNT_COL = "Số hoạt động trong một ngày"
+
+
+def get_script_url():
+    try:
+        return st.secrets.get("APPS_SCRIPT_URL", "").strip()
+    except Exception:
+        return ""
 
 
 def init_db():
@@ -113,6 +121,15 @@ def init_db():
 
 
 def cong_mot_luot_truy_cap():
+    url = get_script_url()
+    if url:
+        try:
+            resp = requests.get(url, params={"action": "inc_visit"}, timeout=10)
+            if resp.ok:
+                return int(resp.json().get("visit_count", 0))
+        except Exception:
+            pass
+
     init_db()
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
@@ -125,6 +142,15 @@ def cong_mot_luot_truy_cap():
 
 
 def lay_so_luot_truy_cap():
+    url = get_script_url()
+    if url:
+        try:
+            resp = requests.get(url, params={"action": "get_visit"}, timeout=10)
+            if resp.ok:
+                return int(resp.json().get("visit_count", 0))
+        except Exception:
+            pass
+
     init_db()
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()

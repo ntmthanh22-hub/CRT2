@@ -2,7 +2,6 @@ import streamlit as st
 import pandas as pd
 import datetime
 import os
-import sqlite3
 import requests
 from PIL import Image, ImageDraw, ImageFont
 import io
@@ -58,8 +57,6 @@ st.markdown("""
 # =====================================================================
 # PHẦN 0: CƠ SỞ DỮ LIỆU VĨNH VIỄN TRÊN GOOGLE SHEETS (QUA APPS SCRIPT)
 # =====================================================================
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_FILE = os.path.join(BASE_DIR, "health_schedule_by_email.db")
 COUNT_COL = "Số hoạt động trong một ngày"
 
 
@@ -276,7 +273,7 @@ def tao_loi_khuyen_ai(day_date_str, due_acts, completed_acts, all_activities):
 
 
 # =====================================================================
-# PHẦN 2: ĐĂNG NHẬP BẰNG EMAIL & QUẢN LÝ SIDEBAR
+# PHẦN 2: MÀN HÌNH ĐĂNG NHẬP EMAIL RIÊNG TƯ (CHỈ HIỆN Ô NHẬP EMAIL)
 # =====================================================================
 
 st.title("🌿 Hệ thống quản lí lịch trình chăm sóc sức khỏe")
@@ -285,40 +282,68 @@ if "da_cong_luot_truy_cap" not in st.session_state:
     cong_mot_luot_truy_cap()
     st.session_state.da_cong_luot_truy_cap = True
 
-query_email = chuan_hoa_email(st.query_params.get("email", ""))
+# Không tự động lấy email từ query_params để tránh mở nhầm lịch của người khác
+if "da_xac_nhan_email" not in st.session_state:
+    st.session_state.da_xac_nhan_email = False
 if "user_email" not in st.session_state:
-    st.session_state.user_email = query_email
+    st.session_state.user_email = ""
+
+# Ẩn sidebar hoàn toàn khi chưa xác nhận Email
+sidebar_state = "expanded" if st.session_state.da_xac_nhan_email else "collapsed"
 
 with st.container(border=True):
     col_mail1, col_mail2 = st.columns([3, 1])
     with col_mail1:
         email_input = st.text_input(
-            "📧 Nhập Email của bạn để mở lại lịch trình và dấu tích đã thực hiện",
-            value=st.session_state.user_email,
-            placeholder="ví dụ: nguoi.dung@gmail.com"
+            "📧 Nhập Email của bạn để xem lịch trình riêng tư",
+            value="",
+            placeholder="ví dụ: nguoi.dung@gmail.com",
+            autocomplete="off"
         )
     with col_mail2:
         st.write("")
         btn_load = st.button("🔓 Mở lịch trình của tôi", use_container_width=True)
 
-cleaned_email = chuan_hoa_email(email_input)
+if btn_load:
+    cleaned_email = chuan_hoa_email(email_input)
+    if not cleaned_email or "@" not in cleaned_email or "." not in cleaned_email:
+        st.warning("⚠️ Vui lòng nhập địa chỉ Email hợp lệ trước khi mở lịch trình.")
+        st.stop()
 
-if not cleaned_email:
-    st.info("👆 Hãy nhập **Email** của bạn rồi bấm **Mở lịch trình của tôi**. Mỗi lần quay lại chỉ cần gõ đúng Email đó là xem lại được toàn bộ lịch trình và các mục đã tích.")
-    st.stop()
+    # Xóa mọi tham số trên URL để bảo mật thông tin người dùng
+    if st.query_params:
+        st.query_params.clear()
 
-if btn_load or cleaned_email != st.session_state.user_email or "activities" not in st.session_state:
+    with st.spinner("Đang tải dữ liệu lịch trình riêng tư của bạn..."):
+        saved_start, saved_days, saved_acts, saved_logs = load_all_user_data_cloud(cleaned_email)
+
     st.session_state.user_email = cleaned_email
-    if st.query_params.get("email", "") != cleaned_email:
-        st.query_params["email"] = cleaned_email
-    saved_start, saved_days, saved_acts, saved_logs = load_all_user_data_cloud(cleaned_email)
     st.session_state.global_start_date = saved_start
     st.session_state.total_days = saved_days
     st.session_state.activities = saved_acts
     st.session_state.checkin_logs = saved_logs
+    st.session_state.da_xac_nhan_email = True
+    st.rerun()
+
+# Khi chưa xác nhận Email: chỉ hiển thị màn hình nhập Email + lượt truy cập ở cuối, không hiện bất kỳ lịch nào
+if not st.session_state.da_xac_nhan_email or not st.session_state.user_email:
+    st.info("🔒 Vì lý do bảo mật, hệ thống chỉ hiển thị lịch trình sau khi bạn nhập **Email** và bấm **Mở lịch trình của tôi**.")
+    st.markdown("---")
+    st.caption(f"Số lượt truy cập: {lay_so_luot_truy_cap()}")
+    st.stop()
 
 active_email = st.session_state.user_email
-st.success(f"Đang làm việc với tài khoản: **{active_email}** — Link mở nhanh của bạn: `?email={active_email}`")
+
+col_info, col_logout = st.columns([4, 1])
+with col_info:
+    st.success(f"Đang xem lịch trình riêng tư của: **{active_email}**")
+with col_logout:
+    if st.button("🔒 Khóa / Đổi Email", use_container_width=True):
+        for k in ["da_xac_nhan_email", "user_email", "global_start_date", "total_days", "activities", "checkin_logs"]:
+            st.session_state.pop(k, None)
+        if st.query_params:
+            st.query_params.clear()
+        st.rerun()
 
 with st.sidebar:
     st.header("⚙️ Thiết lập lịch trình & Hoạt động")

@@ -118,13 +118,11 @@ def chuan_hoa_email(raw_email):
 
 
 def load_all_user_data_cloud(email):
+    """
+    Chỉ tải dữ liệu có thật của email từ Google Sheets.
+    Nếu email chưa từng tạo lịch trình -> trả về danh sách rỗng [] (không tự sinh lịch mẫu).
+    """
     today_date = datetime.date.today()
-
-    default_acts = [
-        {"name": "Tưới cây ban công", "cycle": 2, "start_date": today_date, "mode_tag": "Gộp việc"},
-        {"name": "Tập yoga buổi sáng", "cycle": 3, "start_date": today_date, "mode_tag": "Gộp việc"},
-        {"name": "Uống vitamin / chăm sóc sức khỏe", "cycle": 5, "start_date": today_date, "mode_tag": "Giãn cách"}
-    ]
 
     try:
         res = call_apps_script_get({"action": "get_user_data", "email": email})
@@ -134,36 +132,33 @@ def load_all_user_data_cloud(email):
             raw_acts = res.get("activities", [])
             raw_checkins = res.get("checkins", [])
 
-            if settings:
+            if settings and settings.get("global_start_date"):
                 start_d = datetime.datetime.strptime(settings["global_start_date"], "%Y-%m-%d").date()
-                t_days = int(settings["total_days"])
+                t_days = int(settings.get("total_days", 30))
             else:
                 start_d, t_days = today_date, 30
-                save_user_settings(email, start_d, t_days)
 
-            if raw_acts:
-                acts = []
-                for a in raw_acts:
+            acts = []
+            for a in raw_acts:
+                if str(a.get("name", "")).strip():
                     acts.append({
-                        "name": a["name"],
+                        "name": str(a["name"]).strip(),
                         "cycle": int(a["cycle"]),
                         "start_date": datetime.datetime.strptime(a["start_date"], "%Y-%m-%d").date(),
                         "mode_tag": a.get("mode_tag", "Gộp việc")
                     })
-            else:
-                acts = default_acts
-                save_activities_db(email, acts)
 
             logs = {}
             for c in raw_checkins:
                 logs[(c["target_date"], c["activity_name"])] = bool(c["completed"])
 
-            return start_d, t_days, acts, logs
+            has_existing_schedule = len(acts) > 0
+            return start_d, t_days, acts, logs, has_existing_schedule
     except Exception as e:
         st.session_state["cloud_sync_ok"] = False
         st.session_state["cloud_sync_error"] = str(e)
 
-    return today_date, 30, default_acts, {}
+    return today_date, 30, [], {}, False
 
 
 def save_user_settings(email, global_start_date, total_days):
@@ -273,7 +268,7 @@ def tao_loi_khuyen_ai(day_date_str, due_acts, completed_acts, all_activities):
 
 
 # =====================================================================
-# PHẦN 2: MÀN HÌNH ĐĂNG NHẬP EMAIL RIÊNG TƯ (CHỈ HIỆN Ô NHẬP EMAIL)
+# PHẦN 2: MÀN HÌNH ĐĂNG NHẬP EMAIL RIÊNG TƯ
 # =====================================================================
 
 st.title("🌿 Hệ thống quản lí lịch trình chăm sóc sức khỏe")
@@ -282,14 +277,12 @@ if "da_cong_luot_truy_cap" not in st.session_state:
     cong_mot_luot_truy_cap()
     st.session_state.da_cong_luot_truy_cap = True
 
-# Không tự động lấy email từ query_params để tránh mở nhầm lịch của người khác
 if "da_xac_nhan_email" not in st.session_state:
     st.session_state.da_xac_nhan_email = False
 if "user_email" not in st.session_state:
     st.session_state.user_email = ""
-
-# Ẩn sidebar hoàn toàn khi chưa xác nhận Email
-sidebar_state = "expanded" if st.session_state.da_xac_nhan_email else "collapsed"
+if "has_schedule" not in st.session_state:
+    st.session_state.has_schedule = False
 
 with st.container(border=True):
     col_mail1, col_mail2 = st.columns([3, 1])
@@ -310,22 +303,22 @@ if btn_load:
         st.warning("⚠️ Vui lòng nhập địa chỉ Email hợp lệ trước khi mở lịch trình.")
         st.stop()
 
-    # Xóa mọi tham số trên URL để bảo mật thông tin người dùng
     if st.query_params:
         st.query_params.clear()
 
-    with st.spinner("Đang tải dữ liệu lịch trình riêng tư của bạn..."):
-        saved_start, saved_days, saved_acts, saved_logs = load_all_user_data_cloud(cleaned_email)
+    with st.spinner("Đang kiểm tra dữ liệu của tài khoản..."):
+        saved_start, saved_days, saved_acts, saved_logs, has_existing = load_all_user_data_cloud(cleaned_email)
 
     st.session_state.user_email = cleaned_email
     st.session_state.global_start_date = saved_start
     st.session_state.total_days = saved_days
     st.session_state.activities = saved_acts
     st.session_state.checkin_logs = saved_logs
+    st.session_state.has_schedule = has_existing
     st.session_state.da_xac_nhan_email = True
     st.rerun()
 
-# Khi chưa xác nhận Email: chỉ hiển thị màn hình nhập Email + lượt truy cập ở cuối, không hiện bất kỳ lịch nào
+# Khi chưa xác nhận Email: chỉ hiển thị khung nhập Email và lượt truy cập ở cuối
 if not st.session_state.da_xac_nhan_email or not st.session_state.user_email:
     st.info("🔒 Vì lý do bảo mật, hệ thống chỉ hiển thị lịch trình sau khi bạn nhập **Email** và bấm **Mở lịch trình của tôi**.")
     st.markdown("---")
@@ -336,15 +329,67 @@ active_email = st.session_state.user_email
 
 col_info, col_logout = st.columns([4, 1])
 with col_info:
-    st.success(f"Đang xem lịch trình riêng tư của: **{active_email}**")
+    st.success(f"Tài khoản đang mở: **{active_email}**")
 with col_logout:
     if st.button("🔒 Khóa / Đổi Email", use_container_width=True):
-        for k in ["da_xac_nhan_email", "user_email", "global_start_date", "total_days", "activities", "checkin_logs"]:
+        for k in ["da_xac_nhan_email", "user_email", "global_start_date", "total_days", "activities", "checkin_logs", "has_schedule"]:
             st.session_state.pop(k, None)
         if st.query_params:
             st.query_params.clear()
         st.rerun()
 
+# Nếu là Email mới chưa có lịch trình: không chiếu sẵn lịch trình, cho phép người dùng tự tạo mới
+if not st.session_state.has_schedule or len(st.session_state.activities) == 0:
+    st.info(
+        f"📭 Tài khoản **{active_email}** chưa có lịch trình nào được lưu trước đó. "
+        "Hệ thống không chiếu sẵn lịch mẫu để giữ không gian trống cho lịch trình riêng của bạn."
+    )
+    with st.container(border=True):
+        st.subheader("✨ Tạo lịch trình đầu tiên của bạn")
+        new_start_date = st.date_input(
+            "📅 Ngày bắt đầu mô phỏng chung",
+            value=datetime.date.today(),
+            key="init_global_start"
+        )
+        new_total_days = st.slider(
+            "Số ngày mô phỏng lịch trình",
+            min_value=10,
+            max_value=120,
+            value=30,
+            key="init_total_days"
+        )
+        col_n1, col_n2 = st.columns(2)
+        with col_n1:
+            act_name_1 = st.text_input("Tên hoạt động thứ nhất", placeholder="Ví dụ: Uống thuốc / Tập thể dục...", key="init_act_name")
+        with col_n2:
+            act_cycle_1 = st.number_input("Chu kỳ lặp lại (ngày)", min_value=1, max_value=60, value=2, key="init_act_cycle")
+
+        if st.button("💾 Lưu và bắt đầu lập lịch trình", type="primary"):
+            clean_act_name = (act_name_1 or "").strip() or "Hoạt động 1"
+            first_acts = [{
+                "name": clean_act_name,
+                "cycle": int(act_cycle_1),
+                "start_date": new_start_date,
+                "mode_tag": "Gộp việc"
+            }]
+            st.session_state.global_start_date = new_start_date
+            st.session_state.total_days = int(new_total_days)
+            st.session_state.activities = first_acts
+            st.session_state.checkin_logs = {}
+            st.session_state.has_schedule = True
+
+            save_user_settings(active_email, new_start_date, int(new_total_days))
+            save_activities_db(active_email, first_acts)
+            st.rerun()
+
+    st.markdown("---")
+    st.caption(f"Số lượt truy cập: {lay_so_luot_truy_cap()}")
+    st.stop()
+
+
+# =====================================================================
+# SIDEBAR QUẢN LÝ LỊCH TRÌNH (CHỈ KHI ĐÃ CÓ LỊCH TRÌNH)
+# =====================================================================
 with st.sidebar:
     st.header("⚙️ Thiết lập lịch trình & Hoạt động")
     st.caption(f"Tài khoản: `{active_email}`")

@@ -85,6 +85,20 @@ def call_apps_script_post(payload):
     return resp.json()
 
 
+def parse_date_safe(val, fallback):
+    if not val:
+        return fallback
+    s = str(val).strip()
+    if "T" in s:
+        s = s.split("T")[0]
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return fallback
+
+
 def cong_mot_luot_truy_cap():
     try:
         res = call_apps_script_get({"action": "inc_visit"})
@@ -132,25 +146,31 @@ def load_all_user_data_cloud(email):
             raw_acts = res.get("activities", [])
             raw_checkins = res.get("checkins", [])
 
-            if settings and settings.get("global_start_date"):
-                start_d = datetime.datetime.strptime(settings["global_start_date"], "%Y-%m-%d").date()
-                t_days = int(settings.get("total_days", 30))
-            else:
-                start_d, t_days = today_date, 30
-
             acts = []
             for a in raw_acts:
                 if str(a.get("name", "")).strip():
+                    act_start_d = parse_date_safe(a.get("start_date"), today_date)
                     acts.append({
                         "name": str(a["name"]).strip(),
                         "cycle": int(a["cycle"]),
-                        "start_date": datetime.datetime.strptime(a["start_date"], "%Y-%m-%d").date(),
+                        "start_date": act_start_d,
                         "mode_tag": a.get("mode_tag", "Gộp việc")
                     })
 
+            if settings and settings.get("global_start_date"):
+                start_d = parse_date_safe(settings["global_start_date"], today_date)
+                t_days = int(settings.get("total_days", 30))
+            elif acts:
+                start_d = min(act["start_date"] for act in acts)
+                t_days = int(settings.get("total_days", 30)) if settings else 30
+            else:
+                start_d, t_days = today_date, 30
+
             logs = {}
             for c in raw_checkins:
-                logs[(c["target_date"], c["activity_name"])] = bool(c["completed"])
+                c_date = parse_date_safe(c.get("target_date"), None)
+                if c_date:
+                    logs[(c_date.strftime("%Y-%m-%d"), str(c["activity_name"]))] = bool(c["completed"])
 
             has_existing_schedule = len(acts) > 0
             return start_d, t_days, acts, logs, has_existing_schedule
@@ -318,7 +338,6 @@ if btn_load:
     st.session_state.da_xac_nhan_email = True
     st.rerun()
 
-# Khi chưa xác nhận Email: chỉ hiển thị khung nhập Email và lượt truy cập ở cuối
 if not st.session_state.da_xac_nhan_email or not st.session_state.user_email:
     st.info("🔒 Vì lý do bảo mật, hệ thống chỉ hiển thị lịch trình sau khi bạn nhập **Email** và bấm **Mở lịch trình của tôi**.")
     st.markdown("---")
@@ -338,7 +357,6 @@ with col_logout:
             st.query_params.clear()
         st.rerun()
 
-# Nếu là Email mới chưa có lịch trình: không chiếu sẵn lịch trình, cho phép người dùng tự tạo mới
 if not st.session_state.has_schedule or len(st.session_state.activities) == 0:
     st.info(
         f"📭 Tài khoản **{active_email}** chưa có lịch trình nào được lưu trước đó. "
@@ -394,9 +412,13 @@ with st.sidebar:
     st.header("⚙️ Thiết lập lịch trình & Hoạt động")
     st.caption(f"Tài khoản: `{active_email}`")
 
+    # Tự động bao phủ cả các ngày bắt đầu sớm hơn của hoạt động (ví dụ 10/11)
+    earliest_act_date = min(act["start_date"] for act in st.session_state.activities)
+    default_start = min(st.session_state.get("global_start_date", earliest_act_date), earliest_act_date)
+
     global_start_date = st.date_input(
         "📅 Ngày bắt đầu mô phỏng chung",
-        value=st.session_state.get("global_start_date", datetime.date.today())
+        value=default_start
     )
 
     st.markdown("---")
@@ -408,7 +430,7 @@ with st.sidebar:
             st.session_state.activities.append({
                 "name": "Hoạt động mới",
                 "cycle": 7,
-                "start_date": datetime.date.today(),
+                "start_date": global_start_date,
                 "mode_tag": "Gộp việc"
             })
             save_activities_db(active_email, st.session_state.activities)
@@ -442,16 +464,24 @@ with st.sidebar:
         })
         st.markdown("---")
 
+    # Tự động mở rộng số ngày mô phỏng nếu ngày bắt đầu cũ cách xa ngày hiện tại
+    days_from_start_to_today = max(0, (datetime.date.today() - global_start_date).days)
+    min_recommended_days = max(10, days_from_start_to_today + 15)
+    max_slider_days = max(120, min_recommended_days + 30)
+    current_saved_days = int(st.session_state.get("total_days", 30))
+    slider_default = max(current_saved_days, min(days_from_start_to_today + 30, max_slider_days)) if days_from_start_to_today > 0 else current_saved_days
+
     total_days = st.slider(
         "Số ngày mô phỏng lịch trình",
         min_value=10,
-        max_value=120,
-        value=int(st.session_state.get("total_days", 30))
+        max_value=max_slider_days,
+        value=slider_default
     )
 
     if updated_activities != st.session_state.activities:
         st.session_state.activities = updated_activities
         save_activities_db(active_email, st.session_state.activities)
+        st.rerun()
 
     if (
         global_start_date != st.session_state.get("global_start_date")
@@ -460,6 +490,7 @@ with st.sidebar:
         st.session_state.global_start_date = global_start_date
         st.session_state.total_days = total_days
         save_user_settings(active_email, global_start_date, total_days)
+        st.rerun()
 
 
 # =====================================================================
@@ -665,6 +696,7 @@ else:
 # =====================================================================
 st.markdown("---")
 st.subheader("📅 Bảng Lịch Trình Chi Tiết & Phân Tải Trọng")
+st.caption(f"Hiển thị từ ngày **{global_start_date.strftime('%d/%m/%Y')}** đến **{(global_start_date + datetime.timedelta(days=total_days - 1)).strftime('%d/%m/%Y')}** ({total_days} ngày).")
 
 def highlight_busy(s):
     if s[COUNT_COL] >= 2:

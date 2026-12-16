@@ -56,7 +56,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # =====================================================================
-# PHẦN 0: CƠ SỞ DỮ LIỆU THEO EMAIL & LƯỢT TRUY CẬP (GOOGLE SHEET + SQLITE DỰ PHÒNG)
+# PHẦN 0: CƠ SỞ DỮ LIỆU VĨNH VIỄN TRÊN GOOGLE SHEETS (QUA APPS SCRIPT)
 # =====================================================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "health_schedule_by_email.db")
@@ -70,219 +70,148 @@ def get_script_url():
         return ""
 
 
-def init_db():
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
+def call_apps_script_get(params):
+    url = get_script_url()
+    if not url:
+        return None
+    resp = requests.get(url, params=params, timeout=15)
+    resp.raise_for_status()
+    return resp.json()
 
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS user_activities (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            email TEXT NOT NULL,
-            name TEXT NOT NULL,
-            cycle INTEGER NOT NULL,
-            start_date TEXT NOT NULL,
-            mode_tag TEXT DEFAULT 'Gộp việc'
-        )
-    ''')
 
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS user_settings (
-            email TEXT PRIMARY KEY,
-            global_start_date TEXT NOT NULL,
-            total_days INTEGER DEFAULT 30
-        )
-    ''')
-
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS checkin_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            email TEXT NOT NULL,
-            target_date TEXT NOT NULL,
-            activity_name TEXT NOT NULL,
-            completed INTEGER DEFAULT 0,
-            updated_at TEXT NOT NULL,
-            UNIQUE(email, target_date, activity_name)
-        )
-    ''')
-
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS page_visits (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            visit_count INTEGER NOT NULL DEFAULT 0
-        )
-    ''')
-
-    cursor.execute('''
-        INSERT OR IGNORE INTO page_visits (id, visit_count) VALUES (1, 0)
-    ''')
-
-    conn.commit()
-    conn.close()
+def call_apps_script_post(payload):
+    url = get_script_url()
+    if not url:
+        return None
+    resp = requests.post(url, json=payload, timeout=15)
+    resp.raise_for_status()
+    return resp.json()
 
 
 def cong_mot_luot_truy_cap():
-    url = get_script_url()
-    if url:
-        try:
-            resp = requests.get(url, params={"action": "inc_visit"}, timeout=10)
-            if resp.ok:
-                return int(resp.json().get("visit_count", 0))
-        except Exception:
-            pass
-
-    init_db()
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute('UPDATE page_visits SET visit_count = visit_count + 1 WHERE id = 1')
-    cursor.execute('SELECT visit_count FROM page_visits WHERE id = 1')
-    row = cursor.fetchone()
-    conn.commit()
-    conn.close()
-    return int(row[0]) if row else 0
+    try:
+        res = call_apps_script_get({"action": "inc_visit"})
+        if res and res.get("status") == "ok":
+            count = int(res.get("visit_count", 0))
+            st.session_state["cached_visit_count"] = count
+            st.session_state["cloud_sync_ok"] = True
+            return count
+    except Exception as e:
+        st.session_state["cloud_sync_ok"] = False
+        st.session_state["cloud_sync_error"] = str(e)
+    return st.session_state.get("cached_visit_count", 0)
 
 
 def lay_so_luot_truy_cap():
-    url = get_script_url()
-    if url:
-        try:
-            resp = requests.get(url, params={"action": "get_visit"}, timeout=10)
-            if resp.ok:
-                return int(resp.json().get("visit_count", 0))
-        except Exception:
-            pass
-
-    init_db()
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute('SELECT visit_count FROM page_visits WHERE id = 1')
-    row = cursor.fetchone()
-    conn.close()
-    return int(row[0]) if row else 0
+    if "cached_visit_count" in st.session_state:
+        return st.session_state["cached_visit_count"]
+    try:
+        res = call_apps_script_get({"action": "get_visit"})
+        if res and res.get("status") == "ok":
+            count = int(res.get("visit_count", 0))
+            st.session_state["cached_visit_count"] = count
+            return count
+    except Exception:
+        pass
+    return 0
 
 
 def chuan_hoa_email(raw_email):
     return (raw_email or "").strip().lower()
 
 
-def ensure_default_user_data(email):
-    init_db()
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    today_str = datetime.date.today().strftime("%Y-%m-%d")
+def load_all_user_data_cloud(email):
+    today_date = datetime.date.today()
 
-    cursor.execute('SELECT global_start_date, total_days FROM user_settings WHERE email = ?', (email,))
-    setting_row = cursor.fetchone()
-    if not setting_row:
-        cursor.execute(
-            'INSERT INTO user_settings (email, global_start_date, total_days) VALUES (?, ?, ?)',
-            (email, today_str, 30)
-        )
+    default_acts = [
+        {"name": "Tưới cây ban công", "cycle": 2, "start_date": today_date, "mode_tag": "Gộp việc"},
+        {"name": "Tập yoga buổi sáng", "cycle": 3, "start_date": today_date, "mode_tag": "Gộp việc"},
+        {"name": "Uống vitamin / chăm sóc sức khỏe", "cycle": 5, "start_date": today_date, "mode_tag": "Giãn cách"}
+    ]
 
-    cursor.execute('SELECT COUNT(*) FROM user_activities WHERE email = ?', (email,))
-    if cursor.fetchone()[0] == 0:
-        default_acts = [
-            (email, "Tưới cây ban công", 2, today_str, "Gộp việc"),
-            (email, "Tập yoga buổi sáng", 3, today_str, "Gộp việc"),
-            (email, "Uống vitamin / chăm sóc sức khỏe", 5, today_str, "Giãn cách")
-        ]
-        cursor.executemany(
-            'INSERT INTO user_activities (email, name, cycle, start_date, mode_tag) VALUES (?, ?, ?, ?, ?)',
-            default_acts
-        )
+    try:
+        res = call_apps_script_get({"action": "get_user_data", "email": email})
+        if res and res.get("status") == "ok":
+            st.session_state["cloud_sync_ok"] = True
+            settings = res.get("settings")
+            raw_acts = res.get("activities", [])
+            raw_checkins = res.get("checkins", [])
 
-    conn.commit()
-    conn.close()
+            if settings:
+                start_d = datetime.datetime.strptime(settings["global_start_date"], "%Y-%m-%d").date()
+                t_days = int(settings["total_days"])
+            else:
+                start_d, t_days = today_date, 30
+                save_user_settings(email, start_d, t_days)
 
+            if raw_acts:
+                acts = []
+                for a in raw_acts:
+                    acts.append({
+                        "name": a["name"],
+                        "cycle": int(a["cycle"]),
+                        "start_date": datetime.datetime.strptime(a["start_date"], "%Y-%m-%d").date(),
+                        "mode_tag": a.get("mode_tag", "Gộp việc")
+                    })
+            else:
+                acts = default_acts
+                save_activities_db(email, acts)
 
-def load_user_settings(email):
-    ensure_default_user_data(email)
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute('SELECT global_start_date, total_days FROM user_settings WHERE email = ?', (email,))
-    row = cursor.fetchone()
-    conn.close()
-    if row:
-        return datetime.datetime.strptime(row[0], "%Y-%m-%d").date(), int(row[1])
-    return datetime.date.today(), 30
+            logs = {}
+            for c in raw_checkins:
+                logs[(c["target_date"], c["activity_name"])] = bool(c["completed"])
+
+            return start_d, t_days, acts, logs
+    except Exception as e:
+        st.session_state["cloud_sync_ok"] = False
+        st.session_state["cloud_sync_error"] = str(e)
+
+    return today_date, 30, default_acts, {}
 
 
 def save_user_settings(email, global_start_date, total_days):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute('''
-        INSERT INTO user_settings (email, global_start_date, total_days)
-        VALUES (?, ?, ?)
-        ON CONFLICT(email) DO UPDATE SET
-            global_start_date = excluded.global_start_date,
-            total_days = excluded.total_days
-    ''', (email, global_start_date.strftime("%Y-%m-%d"), int(total_days)))
-    conn.commit()
-    conn.close()
-
-
-def load_activities_db(email):
-    ensure_default_user_data(email)
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute('SELECT name, cycle, start_date, mode_tag FROM user_activities WHERE email = ? ORDER BY id ASC', (email,))
-    rows = cursor.fetchall()
-    conn.close()
-
-    activities = []
-    for r in rows:
-        activities.append({
-            "name": r[0],
-            "cycle": int(r[1]),
-            "start_date": datetime.datetime.strptime(r[2], "%Y-%m-%d").date(),
-            "mode_tag": r[3] if r[3] else "Gộp việc"
+    try:
+        call_apps_script_post({
+            "action": "save_settings",
+            "email": email,
+            "global_start_date": global_start_date.strftime("%Y-%m-%d"),
+            "total_days": int(total_days)
         })
-    return activities
+    except Exception:
+        pass
 
 
 def save_activities_db(email, activities):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute('DELETE FROM user_activities WHERE email = ?', (email,))
-    for act in activities:
-        cursor.execute(
-            'INSERT INTO user_activities (email, name, cycle, start_date, mode_tag) VALUES (?, ?, ?, ?, ?)',
-            (email, act["name"], int(act["cycle"]), act["start_date"].strftime("%Y-%m-%d"), act.get("mode_tag", "Gộp việc"))
-        )
-    conn.commit()
-    conn.close()
-
-
-def load_checkins_db(email):
-    init_db()
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute(
-        'SELECT target_date, activity_name, completed FROM checkin_logs WHERE email = ?',
-        (email,)
-    )
-    rows = cursor.fetchall()
-    conn.close()
-
-    logs = {}
-    for target_date, act_name, completed in rows:
-        logs[(target_date, act_name)] = bool(completed)
-    return logs
+    serialized = [
+        {
+            "name": act["name"],
+            "cycle": int(act["cycle"]),
+            "start_date": act["start_date"].strftime("%Y-%m-%d"),
+            "mode_tag": act.get("mode_tag", "Gộp việc")
+        }
+        for act in activities
+    ]
+    try:
+        call_apps_script_post({
+            "action": "save_activities",
+            "email": email,
+            "activities": serialized
+        })
+    except Exception:
+        pass
 
 
 def save_checkin_status(email, target_date_str, activity_name, completed):
-    init_db()
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    cursor.execute('''
-        INSERT INTO checkin_logs (email, target_date, activity_name, completed, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(email, target_date, activity_name) DO UPDATE SET
-            completed = excluded.completed,
-            updated_at = excluded.updated_at
-    ''', (email, target_date_str, activity_name, 1 if completed else 0, now_str))
-    conn.commit()
-    conn.close()
+    try:
+        call_apps_script_post({
+            "action": "save_checkin",
+            "email": email,
+            "target_date": target_date_str,
+            "activity_name": activity_name,
+            "completed": bool(completed)
+        })
+    except Exception:
+        pass
 
 
 # =====================================================================
@@ -382,10 +311,11 @@ if btn_load or cleaned_email != st.session_state.user_email or "activities" not 
     st.session_state.user_email = cleaned_email
     if st.query_params.get("email", "") != cleaned_email:
         st.query_params["email"] = cleaned_email
-    saved_start, saved_days = load_user_settings(cleaned_email)
+    saved_start, saved_days, saved_acts, saved_logs = load_all_user_data_cloud(cleaned_email)
     st.session_state.global_start_date = saved_start
     st.session_state.total_days = saved_days
-    st.session_state.activities = load_activities_db(cleaned_email)
+    st.session_state.activities = saved_acts
+    st.session_state.checkin_logs = saved_logs
 
 active_email = st.session_state.user_email
 st.success(f"Đang làm việc với tài khoản: **{active_email}** — Link mở nhanh của bạn: `?email={active_email}`")
@@ -479,7 +409,7 @@ except ValueError as err:
     for val in m:
         system_period *= val
 
-checkin_logs = load_checkins_db(active_email)
+checkin_logs = st.session_state.get("checkin_logs", {})
 
 schedule_data = []
 due_items_by_date = []
@@ -653,6 +583,7 @@ if available_dates:
                 key=f"chk_{active_email}_{sel_iso}_{act_name}_{idx_item}"
             )
             if checked_val != item["completed"]:
+                st.session_state.checkin_logs[(sel_iso, act_name)] = checked_val
                 save_checkin_status(active_email, sel_iso, act_name, checked_val)
                 st.rerun()
 else:
@@ -851,4 +782,8 @@ else:
 # PHẦN 8: SỐ LƯỢT TRUY CẬP Ở CUỐI GIAO DIỆN XEM LỊCH
 # =====================================================================
 st.markdown("---")
+if not get_script_url():
+    st.warning("⚠️ Chưa cấu hình APPS_SCRIPT_URL trong Secrets nên số lượt truy cập chưa lưu vào Google Sheets.")
+elif st.session_state.get("cloud_sync_ok") is False:
+    st.warning(f"⚠️ Lỗi kết nối Google Sheets: {st.session_state.get('cloud_sync_error', '')}")
 st.caption(f"Số lượt truy cập: {lay_so_luot_truy_cap()}")
